@@ -1,16 +1,16 @@
 # suffix_proxy.py
 # pip install flask requests beautifulsoup4
 
+import os
 import requests
 from flask import Flask, request, Response
 from bs4 import BeautifulSoup
 from urllib.parse import urlsplit, urlunsplit
 
-import os
 PROXY_DOMAIN = os.environ.get("PROXY_DOMAIN", "proxy.local")
 PROXY_PORT = os.environ.get("PROXY_PORT", "")
 PROXY_SCHEME = "http"
-PORT = 8080
+PORT = int(os.environ.get("PORT", "8080"))
 
 app = Flask(__name__)
 SESSION = requests.Session()
@@ -22,8 +22,6 @@ HOP_BY_HOP = {
     "content-encoding", "accept-encoding",
 }
 
-# ---------------------------------------------------------------- helpers
-
 def target_from_host(host_header: str):
     """example.com.proxy.local:8080 -> example.com"""
     h = host_header.split(":")[0].lower()
@@ -32,24 +30,23 @@ def target_from_host(host_header: str):
         return h[: -len(suffix)]
     return None
 
-
 def to_proxy_url(url: str, base_host: str) -> str:
     """Rewrite an absolute URL so it points back through this proxy."""
     if not url:
         return url
-    if url.startswith("//"):            # protocol-relative
+    if url.startswith("//"):
         url = "http:" + url
     parts = urlsplit(url)
-    if not parts.scheme:                # relative — already proxied
+    if not parts.scheme:
         return url
     if parts.scheme not in ("http", "https"):
         return url
     netloc = parts.netloc
-    if netloc.endswith("." + PROXY_DOMAIN):   # already rewritten
+    if netloc.endswith("." + PROXY_DOMAIN):
         return url
-    new_netloc = f"{netloc}.{PROXY_DOMAIN}"
+    port_part = f":{PROXY_PORT}" if PROXY_PORT else ""
+    new_netloc = f"{netloc}.{PROXY_DOMAIN}{port_part}"
     return urlunsplit((PROXY_SCHEME, new_netloc, parts.path, parts.query, parts.fragment))
-
 
 def rewrite_html(html: str, base_host: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
@@ -76,7 +73,6 @@ def rewrite_html(html: str, base_host: str) -> str:
             el["srcset"] = ", ".join(out)
     return str(soup)
 
-
 def rewrite_css(css: str, base_host: str) -> str:
     import re
     return re.sub(
@@ -85,9 +81,7 @@ def rewrite_css(css: str, base_host: str) -> str:
         css,
     )
 
-
 def fetch(target_host, path, query, method, headers, data):
-    """Try HTTPS first, fall back to HTTP."""
     last_err = None
     for scheme in ("https", "http"):
         url = f"{scheme}://{target_host}{path}"
@@ -101,9 +95,6 @@ def fetch(target_host, path, query, method, headers, data):
         except requests.RequestException as e:
             last_err = e
     raise last_err
-
-
-# ---------------------------------------------------------------- route
 
 @app.route("/", defaults={"path": ""}, methods=["GET", "POST"])
 @app.route("/<path:path>", methods=["GET", "POST"])
@@ -126,7 +117,6 @@ def proxy(path):
     upstream = fetch(target_host, "/" + path, request.query_string.decode(),
                      request.method, fwd_headers, data)
 
-    # Rewrite response headers
     headers = {}
     for k, v in upstream.headers.items():
         lk = k.lower()
@@ -145,7 +135,6 @@ def proxy(path):
         body = upstream.content
 
     return Response(body, status=upstream.status_code, headers=headers)
-
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT)
