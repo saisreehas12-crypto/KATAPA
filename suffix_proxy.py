@@ -1,15 +1,10 @@
-# suffix_proxy.py
-# pip install flask requests beautifulsoup4
-
-import os
-import requests
+# suffix_proxy.py (Codespaces Public Port / Path-based version)
+import os, re, requests
 from flask import Flask, request, Response
 from bs4 import BeautifulSoup
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit, quote, unquote
 
-PROXY_DOMAIN = os.environ.get("PROXY_DOMAIN", "proxy.local")
-PROXY_PORT = os.environ.get("PROXY_PORT", "")
-PROXY_SCHEME = "http"
+BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
 
 app = Flask(__name__)
@@ -22,16 +17,7 @@ HOP_BY_HOP = {
     "content-encoding", "accept-encoding",
 }
 
-def target_from_host(host_header: str):
-    """example.com.proxy.local:8080 -> example.com"""
-    h = host_header.split(":")[0].lower()
-    suffix = "." + PROXY_DOMAIN.lower()
-    if h.endswith(suffix):
-        return h[: -len(suffix)]
-    return None
-
-def to_proxy_url(url: str, base_host: str) -> str:
-    """Rewrite an absolute URL so it points back through this proxy."""
+def to_proxy_url(url: str) -> str:
     if not url:
         return url
     if url.startswith("//"):
@@ -41,14 +27,12 @@ def to_proxy_url(url: str, base_host: str) -> str:
         return url
     if parts.scheme not in ("http", "https"):
         return url
-    netloc = parts.netloc
-    if netloc.endswith("." + PROXY_DOMAIN):
+    if BASE_URL and url.startswith(BASE_URL):
         return url
-    port_part = f":{PROXY_PORT}" if PROXY_PORT else ""
-    new_netloc = f"{netloc}.{PROXY_DOMAIN}{port_part}"
-    return urlunsplit((PROXY_SCHEME, new_netloc, parts.path, parts.query, parts.fragment))
+    encoded = quote(url, safe="")
+    return f"{BASE_URL}/p/{encoded}"
 
-def rewrite_html(html: str, base_host: str) -> str:
+def rewrite_html(html: str) -> str:
     soup = BeautifulSoup(html, "html.parser")
     tag_attrs = {
         "a": "href", "area": "href", "link": "href",
@@ -59,7 +43,7 @@ def rewrite_html(html: str, base_host: str) -> str:
     for tag, attr in tag_attrs.items():
         for el in soup.find_all(tag):
             if el.get(attr):
-                el[attr] = to_proxy_url(el[attr], base_host)
+                el[attr] = to_proxy_url(el[attr])
 
     for el in soup.find_all(["img", "source"]):
         srcset = el.get("srcset")
@@ -68,54 +52,52 @@ def rewrite_html(html: str, base_host: str) -> str:
             for part in srcset.split(","):
                 bits = part.strip().split()
                 if bits:
-                    bits[0] = to_proxy_url(bits[0], base_host)
+                    bits[0] = to_proxy_url(bits[0])
                     out.append(" ".join(bits))
             el["srcset"] = ", ".join(out)
     return str(soup)
 
-def rewrite_css(css: str, base_host: str) -> str:
-    import re
+def rewrite_css(css: str) -> str:
     return re.sub(
         r"url\((['\"]?)([^)'\"]+)\1\)",
-        lambda m: f"url({m.group(1)}{to_proxy_url(m.group(2), base_host)}{m.group(1)})",
+        lambda m: f"url({m.group(1)}{to_proxy_url(m.group(2))}{m.group(1)})",
         css,
     )
 
-def fetch(target_host, path, query, method, headers, data):
+def fetch(url, method, headers, data):
     last_err = None
-    for scheme in ("https", "http"):
-        url = f"{scheme}://{target_host}{path}"
-        if query:
-            url += "?" + query
+    for scheme in ("https://", "http://"):
+        u = url if url.startswith(("http://", "https://")) else scheme + url
         try:
             return SESSION.request(
-                method, url, headers=headers, data=data,
+                method, u, headers=headers, data=data,
                 allow_redirects=False, timeout=20, stream=True,
             )
         except requests.RequestException as e:
             last_err = e
     raise last_err
 
-@app.route("/", defaults={"path": ""}, methods=["GET", "POST"])
-@app.route("/<path:path>", methods=["GET", "POST"])
-def proxy(path):
-    target_host = target_from_host(request.host)
-    if not target_host:
-        return Response(
-            f"Use http://<target-host>.{PROXY_DOMAIN}/ — e.g. "
-            f"http://example.com.{PROXY_DOMAIN}/",
-            status=400,
-        )
+@app.route("/", methods=["GET"])
+def index():
+    return Response(
+        "<h1>Suffix Proxy (Path Mode)</h1>"
+        "<p>Use: <code>/p/https://example.com/</code></p>"
+        "<p>To generate links, append <code>/p/https://site.com/</code> to this page's URL.</p>",
+        mimetype="text/html",
+    )
+
+@app.route("/p/<path:encoded>", methods=["GET", "POST"])
+def proxy(encoded):
+    target = unquote(encoded)
+    if not target.startswith(("http://", "https://")):
+        target = "https://" + target
 
     fwd_headers = {
         k: v for k, v in request.headers.items()
-        if k.lower() not in HOP_BY_HOP and k.lower() != "host"
+        if k.lower() not in HOP_BY_HOP and k.lower() not in ("host", "x-forwarded-host")
     }
-    fwd_headers["Host"] = target_host
-
     data = request.get_data() if request.method in ("POST", "PUT", "PATCH") else None
-    upstream = fetch(target_host, "/" + path, request.query_string.decode(),
-                     request.method, fwd_headers, data)
+    upstream = fetch(target, request.method, fwd_headers, data)
 
     headers = {}
     for k, v in upstream.headers.items():
@@ -123,14 +105,14 @@ def proxy(path):
         if lk in HOP_BY_HOP or lk in ("content-security-policy", "x-frame-options"):
             continue
         if lk == "location":
-            v = to_proxy_url(v, target_host)
+            v = to_proxy_url(v)
         headers[k] = v
 
     ctype = upstream.headers.get("content-type", "")
     if "text/html" in ctype:
-        body = rewrite_html(upstream.text, target_host)
+        body = rewrite_html(upstream.text)
     elif "text/css" in ctype:
-        body = rewrite_css(upstream.text, target_host)
+        body = rewrite_css(upstream.text)
     else:
         body = upstream.content
 
