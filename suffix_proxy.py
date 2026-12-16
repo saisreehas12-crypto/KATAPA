@@ -6,7 +6,9 @@ from flask import Flask, request, Response
 from bs4 import BeautifulSoup
 from urllib.parse import urlsplit, urlunsplit
 
-PROXY_DOMAIN = "proxy.local"   # change this to your domain
+import os
+PROXY_DOMAIN = os.environ.get("PROXY_DOMAIN", "proxy.local")
+PROXY_PORT = os.environ.get("PROXY_PORT", "")
 PROXY_SCHEME = "http"
 PORT = 8080
 
